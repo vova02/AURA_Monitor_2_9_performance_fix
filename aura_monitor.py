@@ -1070,6 +1070,7 @@ class AppHistoryPage(QWidget):
         toolbar.addWidget(self.sort)
         layout.addLayout(toolbar)
         self.table = QTableView()
+        self.table.setObjectName("appHistoryTable")
         self.model = AppHistoryModel(self.table)
         self.table.setModel(self.model)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1543,6 +1544,12 @@ class MainWindow(QMainWindow):
                 border:1px solid #292929;
                 border-radius:5px;
                 outline:0;
+            }}
+            QTableView#appHistoryTable {{
+                background:#141414;
+                alternate-background-color:{PANEL};
+                selection-background-color:#612d39;
+                selection-color:{WHITE};
             }}
             QHeaderView::section {{
                 background:#202020;
