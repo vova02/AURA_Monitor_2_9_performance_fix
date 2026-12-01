@@ -25,17 +25,6 @@ std::uint64_t as_ticks(FILETIME value) {
     return (static_cast<std::uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
 }
 
-std::wstring process_name(const wchar_t* name) {
-    std::wstring display;
-    for (; *name; ++name) {
-        const wchar_t c = *name;
-        if (c >= L' ' && !(c >= 0x7f && c <= 0x9f) &&
-            !(c >= 0x2028 && c <= 0x202e) && !(c >= 0x2066 && c <= 0x2069))
-            display += c;
-    }
-    return display.empty() ? L"—" : display;
-}
-
 bool read_times(HANDLE process, Process& sample) {
     FILETIME creation{}, exit{}, kernel{}, user{};
     if (!GetProcessTimes(process, &creation, &exit, &kernel, &user))
@@ -43,6 +32,26 @@ bool read_times(HANDLE process, Process& sample) {
     sample.identity.started = as_ticks(creation);
     sample.cpu_ticks = as_ticks(kernel) + as_ticks(user);
     return true;
+}
+
+void read_image_path(HANDLE process, Process& sample, bool inspect_modules) {
+    wchar_t path[1024]{};
+    DWORD length = 0;
+    if (sample.identity.pid == GetCurrentProcessId()) {
+        length = GetModuleFileNameW(nullptr, path, 1024);
+    } else {
+        using QueryImage = BOOL(WINAPI*)(HANDLE, DWORD, LPWSTR, PDWORD);
+        static const auto query_image = reinterpret_cast<QueryImage>(
+            reinterpret_cast<void (*)()>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "QueryFullProcessImageNameW")));
+        DWORD capacity = 1024;
+        if (query_image && query_image(process, 0, path, &capacity)) {
+            length = capacity;
+        } else if (inspect_modules) {
+            length = GetModuleFileNameExW(process, nullptr, path, 1024);
+        }
+    }
+    if (length && length < 1023) sample.image_path = clean_label(path, length);
 }
 
 void read_process_usage(Process& sample) {
@@ -57,17 +66,33 @@ void read_process_usage(Process& sample) {
             sample.working_set = memory.WorkingSetSize;
             sample.has_memory = true;
         }
+        read_image_path(with_memory.get(), sample, true);
         return;
     }
     // Vista and later can expose time for processes that deny the stronger rights.
     const Handle limited(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, sample.identity.pid));
-    if (limited && read_times(limited.get(), sample)) return;
+    if (limited && read_times(limited.get(), sample)) {
+        read_image_path(limited.get(), sample, false);
+        return;
+    }
 
     const Handle query(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, sample.identity.pid));
     if (query) read_times(query.get(), sample);
 }
 
 }  // namespace
+
+std::wstring clean_label(const wchar_t* text, std::size_t length) {
+    std::wstring display;
+    for (std::size_t i = 0; i < length && text[i]; ++i) {
+        const wchar_t c = text[i];
+        if (c >= L' ' && !(c >= 0x7f && c <= 0x9f) && c != 0x061c &&
+            c != 0x200e && c != 0x200f &&
+            !(c >= 0x2028 && c <= 0x202e) && !(c >= 0x2066 && c <= 0x2069))
+            display += c;
+    }
+    return display.empty() ? L"—" : display;
+}
 
 bool read_cpu(CpuTimes& times) {
     FILETIME idle{}, kernel{}, user{};
@@ -83,13 +108,20 @@ Capacity read_memory() {
     return {memory.ullAvailPhys, memory.ullTotalPhys};
 }
 
-Capacity read_system_disk() {
+wchar_t system_drive() {
     wchar_t directory[MAX_PATH]{};
     const UINT length = GetWindowsDirectoryW(directory, MAX_PATH);
     if (length < 3 || length >= MAX_PATH || directory[1] != L':' || directory[2] != L'\\')
-        return {};
+        return L'\0';
+    const wchar_t letter = directory[0] >= L'a' && directory[0] <= L'z' ?
+        static_cast<wchar_t>(directory[0] - L'a' + L'A') : directory[0];
+    return letter >= L'A' && letter <= L'Z' ? letter : L'\0';
+}
 
-    const wchar_t drive[] = {directory[0], L':', L'\\', L'\0'};
+Capacity read_system_disk() {
+    const auto letter = system_drive();
+    if (!letter) return {};
+    const wchar_t drive[] = {letter, L':', L'\\', L'\0'};
     if (GetDriveTypeW(drive) != DRIVE_FIXED) return {};
     ULARGE_INTEGER available{}, total{};
     if (!GetDiskFreeSpaceExW(drive, &available, &total, nullptr)) return {};
@@ -132,13 +164,14 @@ bool read_processes(std::vector<Process>& processes) {
     do {
         Process process;
         process.identity.pid = entry.th32ProcessID;
-        process.name = process_name(entry.szExeFile);
+        process.name = clean_label(entry.szExeFile, MAX_PATH);
         process.threads = entry.cntThreads;
         read_process_usage(process);
         if (process.identity.started > snapshot_time) {
             process.identity.started = 0;
             process.cpu_ticks = 0;
             process.has_memory = false;
+            process.image_path.clear();
         }
         rows.push_back(std::move(process));
     } while (Process32NextW(snapshot.get(), &entry));

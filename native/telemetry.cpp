@@ -2,7 +2,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifdef AURA_STATIC_TELEMETRY
+#define AURA_EXPORT
+#else
 #define AURA_EXPORT __declspec(dllexport)
+#endif
 #else
 #include <dlfcn.h>
 #define AURA_EXPORT __attribute__((visibility("default")))
@@ -36,7 +40,10 @@ public:
     Function get(const char* name) const {
         if (!handle_) return nullptr;
 #ifdef _WIN32
-        return reinterpret_cast<Function>(GetProcAddress(handle_, name));
+        // FARPROC is the generic loader type. Use the actual NVML signature,
+        // including its C calling convention on 32-bit Windows.
+        return reinterpret_cast<Function>(
+            reinterpret_cast<void (*)()>(GetProcAddress(handle_, name)));
 #else
         return reinterpret_cast<Function>(dlsym(handle_, name));
 #endif

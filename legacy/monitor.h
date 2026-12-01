@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@ struct ProcessIdentity {
 struct Process {
     ProcessIdentity identity;
     std::wstring name;
+    std::wstring image_path;
     unsigned threads = 0;
     std::uint64_t cpu_ticks = 0;
     std::uint64_t working_set = 0;
@@ -52,8 +54,10 @@ struct Process {
 
 enum class Termination { sent, unavailable, denied };
 
+std::wstring clean_label(const wchar_t* text, std::size_t length);
 bool read_cpu(CpuTimes& times);
 Capacity read_memory();
+wchar_t system_drive();
 Capacity read_system_disk();
 std::wstring system_summary();
 bool read_processes(std::vector<Process>& processes);

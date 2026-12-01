@@ -1,4 +1,5 @@
-#include "monitor.h"
+#include "resources.h"
+#include "sampler.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -14,7 +15,8 @@ constexpr wchar_t window_class[] = L"AuraMonitorLegacyWindow";
 constexpr wchar_t graph_class[] = L"AuraMonitorLegacyGraph";
 constexpr wchar_t app_title[] = L"AURA Monitor Legacy";
 constexpr UINT_PTR dashboard_timer = 1;
-constexpr UINT_PTR process_timer = 2;
+constexpr UINT_PTR shutdown_timer = 2;
+constexpr UINT sample_ready = WM_APP + 1;
 constexpr int search_id = 100;
 constexpr int terminate_id = 101;
 constexpr int interval_id = 102;
@@ -32,13 +34,20 @@ struct App {
     HWND list = nullptr;
     HWND end_process = nullptr;
     HWND process_status = nullptr;
+    HWND process_path = nullptr;
+    HWND devices = nullptr;
+    aura::Sampler sampler;
+    aura::Capacity system_disk;
+    unsigned cpu_mhz = 0;
+    bool closing = false;
     std::vector<aura::Process> processes;
     std::vector<size_t> visible_processes;
     int sort_column = 0;
     bool ascending = true;
     aura::CpuTimes last_cpu{};
     bool has_baseline = false;
-    std::array<int, 90> history{};
+    struct GraphReading { int cpu; int ram; };
+    std::array<GraphReading, 90> history{};
     size_t graph_count = 0;
     size_t graph_next = 0;
 };
@@ -55,7 +64,8 @@ HWND control(const App& app, const wchar_t* type, const wchar_t* text = L"",
 }
 
 bool showing_processes(const App& app) {
-    return TabCtrl_GetCurSel(app.tabs) == 1;
+    const int tab = TabCtrl_GetCurSel(app.tabs);
+    return tab == 1 || tab == 2;
 }
 
 void layout(App& app) {
@@ -71,32 +81,31 @@ void layout(App& app) {
     const int width = std::max<LONG>(0, area.right - left - 12);
     const int height = std::max<LONG>(0, area.bottom - top - 10);
     MoveWindow(app.summary, left, top, width, 46, TRUE);
-    MoveWindow(app.readings, left, top + 50, width, 58, TRUE);
-    MoveWindow(app.graph, left, top + 110, width, std::max(0, height - 146), TRUE);
+    MoveWindow(app.readings, left, top + 50, width, 80, TRUE);
+    MoveWindow(app.graph, left, top + 132, width, std::max(0, height - 168), TRUE);
     MoveWindow(app.interval_label, left, top + height - 27, 150, 23, TRUE);
     MoveWindow(app.interval, left + 150, top + height - 30, 115, 150, TRUE);
 
     MoveWindow(app.search_label, left, top + 4, 50, 23, TRUE);
     MoveWindow(app.search, left + 50, top, std::max(0, width - 240), 25, TRUE);
     MoveWindow(app.end_process, left + width - 180, top, 180, 25, TRUE);
-    MoveWindow(app.list, left, top + 34, width, std::max(0, height - 62), TRUE);
+    MoveWindow(app.list, left, top + 34, width, std::max(0, height - 87), TRUE);
+    MoveWindow(app.process_path, left, top + height - 49, width, 23, TRUE);
+    MoveWindow(app.devices, left, top, width, height, TRUE);
     MoveWindow(app.process_status, left, top + height - 22, width, 22, TRUE);
     ListView_SetColumnWidth(app.list, 0, std::max(160, width - 350));
 }
 
 void show_tab(App& app) {
+    const int tab = TabCtrl_GetCurSel(app.tabs);
     const bool processes = showing_processes(app);
     for (HWND item : {app.summary, app.readings, app.graph, app.interval_label, app.interval})
-        ShowWindow(item, processes ? SW_HIDE : SW_SHOW);
-    for (HWND item : {app.search_label, app.search, app.list, app.end_process, app.process_status})
+        ShowWindow(item, tab == 0 ? SW_SHOW : SW_HIDE);
+    for (HWND item : {app.search_label, app.search, app.list, app.process_status, app.process_path})
         ShowWindow(item, processes ? SW_SHOW : SW_HIDE);
-}
-
-std::wstring capacity_text(aura::Capacity capacity) {
-    if (!capacity.total || capacity.available > capacity.total) return L"—";
-    constexpr std::uint64_t mib = 1024 * 1024;
-    return std::to_wstring((capacity.total - capacity.available) / mib) + L" / " +
-           std::to_wstring(capacity.total / mib) + L" МиБ";
+    ShowWindow(app.end_process, tab == 1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(app.devices, tab == 3 ? SW_SHOW : SW_HIDE);
+    app.sampler.show_page(processes, tab == 3);
 }
 
 void refresh_dashboard(App& app) {
@@ -106,12 +115,18 @@ void refresh_dashboard(App& app) {
     app.has_baseline = have_sample;
     if (have_sample) app.last_cpu = current;
 
-    app.history[app.graph_next] = load;
+    const auto memory = aura::read_memory();
+    const int ram = aura::valid_capacity(memory) ?
+        static_cast<int>(100.0 * (memory.total - memory.available) / memory.total) : -1;
+    app.history[app.graph_next] = {load, ram};
     app.graph_next = (app.graph_next + 1) % app.history.size();
     app.graph_count = std::min(app.graph_count + 1, app.history.size());
-    const std::wstring cpu = load >= 0 ? std::to_wstring(load) + L" %" : L"—";
-    const std::wstring readings = L"CPU: " + cpu + L"\r\nПамять: " + capacity_text(aura::read_memory()) +
-                                  L"\r\nСистемный диск: " + capacity_text(aura::read_system_disk());
+    const std::wstring cpu = load >= 0 ? std::to_wstring(load) + L" %" : L"Недоступно";
+    const std::wstring mhz = app.cpu_mhz ? std::to_wstring(app.cpu_mhz) + L" МГц" : L"Недоступно";
+    const std::wstring readings = L"CPU: " + cpu + L"   |   Частота ОС: " + mhz +
+        L"\r\nRAM: " + aura::capacity_text(memory) +
+        L"\r\nВиртуальная память (commit): " + aura::capacity_text(aura::read_commit()) +
+        L"\r\nСистемный диск: " + aura::capacity_text(app.system_disk);
     SetWindowTextW(app.readings, readings.c_str());
     InvalidateRect(app.graph, nullptr, FALSE);
 }
@@ -131,6 +146,9 @@ void update_process_button(const App& app) {
     const auto* process = selected_process(app);
     EnableWindow(app.end_process, process && process->identity.valid() &&
                                   process->identity.pid != GetCurrentProcessId());
+    const auto* path = process && !process->image_path.empty() ?
+        process->image_path.c_str() : L"Путь к EXE недоступен";
+    SetWindowTextW(app.process_path, path);
 }
 
 void rebuild_process_list(App& app, const aura::ProcessIdentity& selected) {
@@ -188,16 +206,21 @@ void rebuild_process_list(App& app, const aura::ProcessIdentity& selected) {
     SetWindowTextW(app.process_status, status.c_str());
 }
 
-void refresh_processes(App& app) {
+void accept_sample(App& app) {
+    aura::SlowSample sample;
+    if (!app.sampler.take(sample) || app.closing) return;
+    app.system_disk = sample.disk;
+    app.cpu_mhz = sample.cpu_mhz;
+    if (!sample.devices.empty() && TabCtrl_GetCurSel(app.tabs) == 3)
+        SetWindowTextW(app.devices, sample.devices.c_str());
+    if (!sample.has_processes || !showing_processes(app)) return;
+
     const auto* old = selected_process(app);
     const auto selected = old ? old->identity : aura::ProcessIdentity{};
-    if (!aura::read_processes(app.processes)) {
-        app.processes.clear();
-        rebuild_process_list(app, {});
-        SetWindowTextW(app.process_status, L"Список процессов недоступен.");
-        return;
-    }
+    app.processes.swap(sample.processes);
     rebuild_process_list(app, selected);
+    if (!sample.processes_ok)
+        SetWindowTextW(app.process_status, L"Список процессов недоступен.");
 }
 
 void show_process_cell(const App& app, LVITEMW& item) {
@@ -236,7 +259,6 @@ void confirm_termination(App& app) {
     if (result == aura::Termination::sent) message = L"Запрос на завершение отправлен.";
     if (result == aura::Termination::denied) message = L"Windows не разрешила завершить процесс.";
     MessageBoxW(app.window, message, app_title, MB_OK | MB_ICONINFORMATION);
-    refresh_processes(app);
 }
 
 bool create_controls(App& app) {
@@ -252,16 +274,19 @@ bool create_controls(App& app) {
     app.end_process = control(app, L"BUTTON", L"Завершить процесс…", WS_TABSTOP, terminate_id);
     app.list = control(app, WC_LISTVIEWW, L"", LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL |
                        LVS_SHOWSELALWAYS | WS_TABSTOP, 0, WS_EX_CLIENTEDGE);
-    app.process_status = control(app, L"STATIC");
+    app.process_status = control(app, L"STATIC", L"Ожидание снимка процессов");
+    app.process_path = control(app, L"STATIC", L"", SS_NOPREFIX | SS_PATHELLIPSIS);
+    app.devices = control(app, L"EDIT", L"Ожидание показаний дисков и сети", WS_VSCROLL |
+                          ES_MULTILINE | ES_READONLY | WS_TABSTOP, 0, WS_EX_CLIENTEDGE);
 
     if (!app.tabs || !app.summary || !app.readings || !app.graph || !app.interval_label ||
         !app.interval || !app.search_label || !app.search || !app.list || !app.end_process ||
-        !app.process_status)
+        !app.process_status || !app.process_path || !app.devices)
         return false;
     SetWindowPos(app.tabs, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    const wchar_t* titles[] = {L"Панель", L"Процессы"};
-    for (int i = 0; i < 2; ++i) {
+    const wchar_t* titles[] = {L"Панель", L"Процессы", L"Журнал приложений", L"Диски и сеть"};
+    for (int i = 0; i < 4; ++i) {
         TCITEMW tab{};
         tab.mask = TCIF_TEXT;
         tab.pszText = const_cast<wchar_t*>(titles[i]);
@@ -285,7 +310,7 @@ bool create_controls(App& app) {
     show_tab(app);
     update_process_button(app);
     refresh_dashboard(app);
-    return true;
+    return app.sampler.start(app.window, sample_ready);
 }
 
 LRESULT CALLBACK graph_procedure(HWND graph, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -301,20 +326,23 @@ LRESULT CALLBACK graph_procedure(HWND graph, UINT message, WPARAM wparam, LPARAM
     RECT title = client;
     title.left += 8;
     title.top += 5;
-    DrawTextW(dc, L"История загрузки CPU, 0–100 %", -1, &title, DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, L"История, 0–100 %   |   CPU — сплошная линия, RAM — пунктир", -1, &title, DT_SINGLELINE | DT_NOPREFIX);
     const auto* app = reinterpret_cast<const App*>(GetWindowLongPtrW(graph, GWLP_USERDATA));
     const int bottom = client.bottom - 8;
     const int height = std::max(0, bottom - 25);
     const int width = std::max<LONG>(0, client.right - 16);
     if (app && app->graph_count && height && width) {
-        HPEN pen = CreatePen(PS_SOLID, 2, GetSysColor(COLOR_HIGHLIGHT));
-        if (pen) {
+        for (const bool cpu : {true, false}) {
+            HPEN pen = CreatePen(cpu ? PS_SOLID : PS_DOT, 1,
+                                 GetSysColor(cpu ? COLOR_HIGHLIGHT : COLOR_WINDOWTEXT));
+            if (!pen) continue;
             const HGDIOBJ previous = SelectObject(dc, pen);
             const size_t size = app->history.size();
             const size_t start = (app->graph_next + size - app->graph_count) % size;
             bool connected = false;
             for (size_t i = 0; i < app->graph_count; ++i) {
-                const int value = app->history[(start + i) % size];
+                const auto& sample = app->history[(start + i) % size];
+                const int value = cpu ? sample.cpu : sample.ram;
                 if (value < 0) {
                     connected = false;
                     continue;
@@ -343,8 +371,8 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     switch (message) {
     case WM_CREATE:
-        if (!create_controls(*app) || !SetTimer(window, dashboard_timer, 1000, nullptr) ||
-            !SetTimer(window, process_timer, 4000, nullptr)) return -1;
+        if (!SetTimer(window, dashboard_timer, 1000, nullptr) || !create_controls(*app))
+            return -1;
         break;
     case WM_SIZE:
         if (app && app->tabs && app->list) layout(*app);
@@ -355,11 +383,30 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
         return 0;
     }
     case WM_TIMER:
-        if (wparam == dashboard_timer) refresh_dashboard(*app);
-        if (wparam == process_timer && showing_processes(*app)) refresh_processes(*app);
+        if (app->closing) {
+            if (app->sampler.finished()) DestroyWindow(window);
+        } else if (wparam == dashboard_timer) {
+            accept_sample(*app);
+            refresh_dashboard(*app);
+        }
+        return 0;
+    case sample_ready:
+        accept_sample(*app);
+        return 0;
+    case WM_CLOSE:
+        if (!app->closing) {
+            app->closing = true;
+            app->sampler.stop();
+            if (SetTimer(window, shutdown_timer, 150, nullptr))
+                KillTimer(window, dashboard_timer);
+            SetWindowTextW(window, L"AURA Monitor Legacy — завершение опроса…");
+        }
+        if (app->sampler.finished()) DestroyWindow(window);
         return 0;
     case WM_COMMAND:
-        if (LOWORD(wparam) == terminate_id && HIWORD(wparam) == BN_CLICKED)
+        if (app->closing) return 0;
+        if (LOWORD(wparam) == terminate_id && HIWORD(wparam) == BN_CLICKED &&
+            TabCtrl_GetCurSel(app->tabs) == 1)
             confirm_termination(*app);
         if (LOWORD(wparam) == search_id && HIWORD(wparam) == EN_CHANGE && app->list) {
             const auto* row = selected_process(*app);
@@ -372,10 +419,15 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
         }
         return 0;
     case WM_NOTIFY: {
+        if (app->closing) return 0;
         const auto* notification = reinterpret_cast<const NMHDR*>(lparam);
         if (notification->hwndFrom == app->tabs && notification->code == TCN_SELCHANGE) {
             show_tab(*app);
-            if (showing_processes(*app)) refresh_processes(*app);
+            if (showing_processes(*app)) {
+                app->sort_column = TabCtrl_GetCurSel(app->tabs) == 2 ? 2 : 0;
+                app->ascending = app->sort_column == 0;
+                rebuild_process_list(*app, {});
+            }
         }
         if (notification->hwndFrom == app->list) {
             if (notification->code == LVN_GETDISPINFOW)
@@ -394,7 +446,8 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM wparam, LPAR
     }
     case WM_DESTROY:
         KillTimer(window, dashboard_timer);
-        KillTimer(window, process_timer);
+        app->sampler.stop();
+        KillTimer(window, shutdown_timer);
         PostQuitMessage(0);
         return 0;
     }
