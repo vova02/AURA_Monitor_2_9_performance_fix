@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+/build/
+/dist/
+/aura_native.dll
+/libaura_native.so
